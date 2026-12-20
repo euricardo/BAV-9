@@ -1,0 +1,25 @@
+// Modo rodopia: grupo ciclico de ordem 800, modulo 0,72 (unidades 10^-10)
+localparam [33:0] MODULO = 34'd7200000000;   // 0,72 x 10^10
+localparam [32:0] PASSO  = 33'd9000000;      // 0,0009 x 10^10
+reg  [32:0] acc;
+wire [33:0] soma  = {1'b0, acc} + {1'b0, PASSO};   // sempre < 2 x MODULO
+wire [33:0] reduz = (soma >= MODULO) ? (soma - MODULO) : soma;
+always @(posedge clk) begin
+    if (rst)       acc <= 33'd0;
+    else if (step) acc <= reduz[32:0];              // reduz < MODULO < 2^33
+end
+// apos exatamente 800 passos: acc == 0; todos os estados = 0 (mod 9)
+
+Por que não é um campo finito — e o que é
+Um campo finito (campo de Galois) existe somente com pⁿ elementos (potência de primo). Verificando as ordens do seu modelo:
+800 = 2⁵ × 5² → não é potência de primo;
+801 = 3² × 89 → não é potência de primo;
+7200 = 2⁵ × 3² × 5² → não é potência de primo.
+Testemunha concreta em Z/800Z: 2 × 400 ≡ 0 (divisor de zero), e apenas φ(800) = 320 dos 800 elementos têm inverso multiplicativo. Logo, não há campo com essa contagem.
+O que você construiu, com nome preciso: o subgrupo cíclico gerado por 9 dentro de Z/7200Z, de ordem 7200 ÷ 9 = 800, isomorfo a Z/800Z. Todos os axioms fecham: fechamento, identidade 0, inverso aditivo de 9k é 9(800−k), associatividade, gerador de ordem 800.
+3. A "simetria perfeita do 9" é exatamente essa estrutura
+Todo elemento do grupo é múltiplo de 9 (o reticulado de pesos é o ideal 9Z).
+O próprio módulo é múltiplo de 9: 7200 mod 9 = 0 e 7200000000 mod 9 = 0.
+Consequência: a rodopia (redução mod 0,72) preserva o invariante ≡ 0 (mod 9). Qualquer agregação — quadrante, trilha, volta completa — mantém raiz digital 9. A propriedade do 9 não é um acidente numérico: é a condição de fechamento do subgrupo ⟨9⟩. Isso é demonstrável e é o núcleo real do BAV-9.
+4. Consequência exata para o hardware: 33 bits, não 520
+Como 7200000000 < 2³³ = 8589934592, o acumulador modular do peso precisa de apenas 33 bits. E como cada parcela é menor que o módulo, a redução custa uma subtração condicional (sem divisor):
