@@ -1,0 +1,195 @@
+`timescale 1ns/1ps
+//=============================================================================
+// bav9_coproc.v — Co-processador matematico BAV-9
+// Camada de pesos: GRUPO CICLICO FINITO de ordem 800 (nao e campo finito).
+// Aritmetica inteira exata, sem ponto flutuante. Unidade de peso: 10^-10.
+//   PASSO  = 9000000    = 0,0009 x 10^10
+//   MODULO = 7200000000 = 0,72 x 10^10 = 800 x PASSO  (multiplo de 9)
+// Angulo: passo de 0,9 grau = 9 decimos de grau; 720 graus = 7200 decimos.
+// Indices 1-base: Q1..Q80, trilha 1..20, setor 1..40.
+//=============================================================================
+module bav9_coproc #(
+    parameter [63:0] PASSO      = 64'd9000000,
+    parameter [63:0] MODULO     = 64'd7200000000,
+    parameter integer N_CELLS   = 800,
+    parameter integer N_QUAD    = 80,
+    parameter integer CELLS_QUAD= 10,
+    parameter integer N_DIGITS  = 80
+)(
+    input  wire         clk,
+    input  wire         rst,          // sincrono, ativo em nivel alto
+    input  wire         start,
+    input  wire [3:0]   cmd,
+    input  wire [319:0] digit_bcd,    // 80 digitos BCD (Q1 = nibble mais alto)
+    input  wire [31:0]  step_index,   // k (1-base) para angulo
+    output wire         busy,
+    output reg          done,
+    output reg          error,
+    output reg  [3:0]   error_code,
+    output reg  [63:0]  result,       // peso livre (10^-10)
+    output reg  [32:0]  result_mod,   // peso no grupo (mod MODULO)
+    output reg  [15:0]  angle_ddeg,   // angulo em decimos de grau (0..7199)
+    output reg  [7:0]   quadrant,     // Q1..Q80
+    output reg  [5:0]   track,        // trilha 1..20
+    output reg  [6:0]   sector,       // setor 1..40
+    output reg  [9:0]   digit_sum,    // S(N), 0..720
+    output reg          partition_ok, // Σ quadrantes == Σ pesos
+    output reg          invariant9_ok // todos os estados = 0 (mod 9)
+);
+
+    localparam [3:0] CMD_KERNEL_FREE = 4'h1;
+    localparam [3:0] CMD_KERNEL_MOD  = 4'h2;
+    localparam [3:0] CMD_RAMP_FREE   = 4'h3;
+    localparam [3:0] CMD_DIGIT_A     = 4'h4;
+    localparam [3:0] CMD_DIGIT_B     = 4'h5;
+    localparam [3:0] CMD_ANGLE       = 4'h6;
+    localparam [3:0] CMD_SELFCHECK   = 4'h7;
+
+    localparam [3:0] E_NONE       = 4'h0;
+    localparam [3:0] E_BAD_CMD    = 4'h1;
+    localparam [3:0] E_BAD_DIGIT  = 4'h2;
+    localparam [3:0] E_PARTITION  = 4'h3;
+    localparam [3:0] E_STEP_RANGE = 4'h5;
+
+    localparam [1:0] S_IDLE = 2'd0, S_SCAN = 2'd1, S_DONE = 2'd2, S_FAIL = 2'd3;
+
+    reg [1:0]  state;
+    reg [3:0]  cmd_lat;
+    reg [31:0] i;
+    reg [63:0] acc_free, acc_mod, q_acc, quad_total;
+    reg        inv9;
+
+    assign busy = (state == S_SCAN);
+
+    //--- motor de varredura (combinacional) ---
+    wire [63:0] weight = (cmd_lat == CMD_RAMP_FREE)
+                       ? ({32'd0, (i + 32'd1)}) * PASSO
+                       : PASSO;
+    wire [63:0] acc_free_n = acc_free + weight;
+    wire [63:0] sum_mod    = acc_mod + weight;
+    wire [63:0] acc_mod_n  = (sum_mod >= MODULO) ? (sum_mod - MODULO) : sum_mod;
+    wire [63:0] q_acc_n    = q_acc + weight;
+    wire        end_quad   = (i % CELLS_QUAD == CELLS_QUAD - 1);
+    wire [63:0] quad_total_n = end_quad ? (quad_total + q_acc_n) : quad_total;
+    wire [63:0] q_acc_reset  = end_quad ? 64'd0 : q_acc_n;
+    wire        inv9_n     = inv9 && (weight % 64'd9 == 64'd0);
+    wire        last       = (i == N_CELLS - 1);
+
+    //--- pesagem BCD (combinacional): soma dos 80 digitos ---
+    reg [10:0] dsum_c;
+    reg        bad_digit_c;
+    integer    d;
+    always @* begin
+        dsum_c = 11'd0;
+        bad_digit_c = 1'b0;
+        for (d = 0; d < N_DIGITS; d = d + 1) begin
+            if (digit_bcd[d*4 +: 4] > 4'd9) bad_digit_c = 1'b1;
+            dsum_c = dsum_c + {7'd0, digit_bcd[d*4 +: 4]};
+        end
+    end
+    wire [63:0] dsum_ext = {53'd0, dsum_c};
+    wire [63:0] digit_weight = (cmd == CMD_DIGIT_A)
+                             ? (dsum_ext + 64'd80) * PASSO
+                             : dsum_ext * PASSO;
+    wire [63:0] digit_weight_mod = digit_weight % MODULO;
+
+    //--- angulo exato (combinacional): k -> decimos de grau + indices ---
+    wire        step_valid = (step_index != 32'd0);
+    wire [31:0] km1   = step_index - 32'd1;
+    wire [31:0] w0    = km1 % N_CELLS;          // 0..799
+    wire [31:0] w     = w0 + 32'd1;             // 1..800
+    wire [31:0] angle_c  = (32'd9 * w) % 32'd7200;
+    wire [31:0] quad_c   = w0 / 32'd10 + 32'd1;
+    wire [31:0] track_c  = w0 / 32'd40 + 32'd1;
+    wire [31:0] sector_c = w0 % 32'd40 + 32'd1;
+
+    //--- maquina de estados ---
+    always @(posedge clk) begin
+        if (rst) begin
+            state <= S_IDLE; cmd_lat <= 4'd0; i <= 32'd0;
+            acc_free <= 64'd0; acc_mod <= 64'd0; q_acc <= 64'd0;
+            quad_total <= 64'd0; inv9 <= 1'b1;
+            done <= 1'b0; error <= 1'b0; error_code <= E_NONE;
+            result <= 64'd0; result_mod <= 33'd0; angle_ddeg <= 16'd0;
+            quadrant <= 8'd0; track <= 6'd0; sector <= 7'd0; digit_sum <= 10'd0;
+            partition_ok <= 1'b0; invariant9_ok <= 1'b0;
+        end else begin
+            case (state)
+                S_IDLE, S_DONE, S_FAIL: begin
+                    if (start) begin
+                        done <= 1'b0; error <= 1'b0; error_code <= E_NONE;
+                        result <= 64'd0; result_mod <= 33'd0; angle_ddeg <= 16'd0;
+                        quadrant <= 8'd0; track <= 6'd0; sector <= 7'd0;
+                        digit_sum <= 10'd0; partition_ok <= 1'b0; invariant9_ok <= 1'b0;
+                        cmd_lat <= cmd;
+                        case (cmd)
+                            CMD_KERNEL_FREE, CMD_KERNEL_MOD,
+                            CMD_RAMP_FREE, CMD_SELFCHECK: begin
+                                i <= 32'd0; acc_free <= 64'd0; acc_mod <= 64'd0;
+                                q_acc <= 64'd0; quad_total <= 64'd0; inv9 <= 1'b1;
+                                state <= S_SCAN;
+                            end
+                            CMD_DIGIT_A, CMD_DIGIT_B: begin
+                                if (bad_digit_c) begin
+                                    error <= 1'b1; error_code <= E_BAD_DIGIT;
+                                    state <= S_FAIL;
+                                end else begin
+                                    digit_sum  <= dsum_c[9:0];
+                                    result     <= digit_weight;
+                                    result_mod <= digit_weight_mod[32:0];
+                                    done <= 1'b1; state <= S_DONE;
+                                end
+                            end
+                            CMD_ANGLE: begin
+                                if (!step_valid) begin
+                                    error <= 1'b1; error_code <= E_STEP_RANGE;
+                                    state <= S_FAIL;
+                                end else begin
+                                    angle_ddeg <= angle_c[15:0];
+                                    quadrant   <= quad_c[7:0];
+                                    track      <= track_c[5:0];
+                                    sector     <= sector_c[6:0];
+                                    done <= 1'b1; state <= S_DONE;
+                                end
+                            end
+                            default: begin
+                                error <= 1'b1; error_code <= E_BAD_CMD;
+                                state <= S_FAIL;
+                            end
+                        endcase
+                    end
+                end
+                S_SCAN: begin
+                    acc_free   <= acc_free_n;
+                    acc_mod    <= acc_mod_n;
+                    q_acc      <= q_acc_reset;
+                    quad_total <= quad_total_n;
+                    inv9       <= inv9_n;
+                    if (last) begin
+                        result        <= acc_free_n;
+                        result_mod    <= acc_mod_n[32:0];
+                        partition_ok  <= (quad_total_n == acc_free_n);
+                        invariant9_ok <= inv9_n && (acc_free_n % 64'd9 == 64'd0);
+                        if (cmd_lat == CMD_SELFCHECK) begin
+                            if ((acc_free_n == MODULO) && (acc_mod_n == 64'd0)
+                                && (quad_total_n == acc_free_n) && inv9_n
+                                && (acc_free_n % 64'd9 == 64'd0)
+                                && (PASSO * N_CELLS == MODULO)
+                                && (MODULO % 64'd9 == 64'd0)) begin
+                                done <= 1'b1; state <= S_DONE;
+                            end else begin
+                                error <= 1'b1; error_code <= E_PARTITION;
+                                state <= S_FAIL;
+                            end
+                        end else begin
+                            done <= 1'b1; state <= S_DONE;
+                        end
+                    end else begin
+                        i <= i + 32'd1;
+                    end
+                end
+                default: state <= S_IDLE;
+            endcase
+        end
+    end
+endmodule
