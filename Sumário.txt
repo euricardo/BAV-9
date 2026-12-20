@@ -1,0 +1,6 @@
+Teste	Resultado	Detalhe
+T1 — sem dataset_ready	✅ FAILED, código 4'h5	falha no ciclo 3, done = 0
+T2 — varredura completa	✅ total = 2883600000000	término no ciclo 803; endereços 0 a 799 e 0 a 79 emitidos exatamente uma vez cada (sem off-by-one)
+T3 — reinício	✅ reproduz 2883600000000	idêntico ao T2
+T4 — quadrante corrompido (+1)	✅ FAILED, código 4'h6	identidade de partição detectou a corrupção
+T5 — ACC_W = 41	✅ FAILED, overflow = 1, código 4'h2	estouro no ciclo 73, ao receber o 70.º quadrante: soma parcial 2208150000000 ≥ 2^41 = 2199023255552
